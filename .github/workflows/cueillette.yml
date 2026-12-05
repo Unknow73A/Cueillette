@@ -1,0 +1,83 @@
+name: Construire Cueillette
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  construire:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.CUEILLETTE_KEYSTORE_B64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Décompresser le projet (le zip déposé dans le dépôt)
+        run: |
+          ZIP=$(ls cueillette*.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP" ]; then unzip -q -o "$ZIP" -d projet; echo "P=projet/cueillette" >> "$GITHUB_ENV"
+          elif [ -f settings.gradle ]; then echo "P=." >> "$GITHUB_ENV"
+          else echo "SKIP=1" >> "$GITHUB_ENV"; echo "::notice::Pas encore de cueillette.zip dans le dépôt : rien à construire. Déposez le zip."; fi
+
+      - uses: actions/setup-node@v4
+        if: env.SKIP != '1'
+        with:
+          node-version: '20'
+      - name: Tests (la construction s'arrête si un test échoue)
+        if: env.SKIP != '1'
+        run: node "$P/tests/logic.test.js"
+
+      - uses: actions/setup-java@v4
+        if: env.SKIP != '1'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android 16 (API 36)
+        if: env.SKIP != '1'
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: APK d'essai
+        if: env.SKIP != '1'
+        run: |
+          mkdir -p sortie
+          cd "$P" && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/sortie/Cueillette-essai.apk"
+
+      # Version pour le Play Store : seulement si la clé de publication est rangée dans les secrets du dépôt.
+      - name: AAB de publication (si la clé est dans les secrets)
+        env:
+          KS_B64: ${{ secrets.CUEILLETTE_KEYSTORE_B64 }}
+          CUEILLETTE_KEYSTORE_PASSWORD: ${{ secrets.CUEILLETTE_KEYSTORE_PASSWORD }}
+          CUEILLETTE_KEY_ALIAS: ${{ secrets.CUEILLETTE_KEY_ALIAS }}
+          CUEILLETTE_KEY_PASSWORD: ${{ secrets.CUEILLETTE_KEY_PASSWORD }}
+        if: env.HAS_KEY == 'true' && env.SKIP != '1'
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/publication.keystore"
+          cd "$P" && CUEILLETTE_KEYSTORE_PATH="$RUNNER_TEMP/publication.keystore" ./gradlew bundleRelease --no-daemon
+          cp app/build/outputs/bundle/release/app-release.aab "$GITHUB_WORKSPACE/sortie/Cueillette.aab"
+          rm -f "$RUNNER_TEMP/publication.keystore"
+
+      - uses: actions/upload-artifact@v4
+        if: env.SKIP != '1'
+        with:
+          name: Cueillette
+          path: sortie/
+          if-no-files-found: error
+
+      - name: Publier l'APK dans « Releases »
+        if: env.SKIP != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "essai-${{ github.run_number }}" sortie/Cueillette-essai.apk \
+            --repo "${{ github.repository }}" \
+            --title "Cueillette essai ${{ github.run_number }}" \
+            --notes "Touchez Cueillette-essai.apk pour le télécharger, puis Installer." \
+            --latest
